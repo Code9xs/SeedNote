@@ -1,0 +1,26 @@
+[package]
+name = "seednote"
+version = "0.1.0"
+description = "Conversation-driven note app"
+edition = "2021"
+rust-version = "1.70"
+
+[lib]
+name = "seednote_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = ["codegen"] }
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", features = ["json", "stream"] }
+tokio = { version = "1", features = ["full"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+async-trait = "0.1"
+keyring = "2"
+dirs = "5"
+base64 = "0.22"
+regex = "1"
