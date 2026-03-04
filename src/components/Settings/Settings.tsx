@@ -5,6 +5,7 @@ import { motion } from 'framer-motion'
 const PRESETS = [
   { id: 'openai', name: 'OpenAI', baseUrl: 'https://api.openai.com', defaultModel: 'gpt-4o-mini' },
   { id: 'deepseek', name: 'DeepSeek', baseUrl: 'https://api.deepseek.com', defaultModel: 'deepseek-chat' },
+  { id: 'zhipu', name: '智谱 GLM', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', defaultModel: 'glm-5' },
   { id: 'gemini', name: 'Google Gemini', baseUrl: 'https://generativelanguage.googleapis.com', defaultModel: 'gemini-1.5-flash' },
   { id: 'custom', name: '自定义', baseUrl: '', defaultModel: 'gpt-4o-mini' },
 ] as const
@@ -83,6 +84,7 @@ export default function Settings({ onClose }: { onClose: () => void }) {
       const next = await invoke<LlmConfigPayload>('get_llm_config')
       setConfig(next)
       setAddPreset(null)
+      window.dispatchEvent(new CustomEvent('seednote-llm-config-changed'))
     } catch (e) {
       setError(String(e))
     }
@@ -115,6 +117,7 @@ export default function Settings({ onClose }: { onClose: () => void }) {
       const next = await invoke<LlmConfigPayload>('get_llm_config')
       setConfig(next)
       setEdits({})
+      window.dispatchEvent(new CustomEvent('seednote-llm-config-changed'))
       onClose()
     } catch (e) {
       setError(String(e))
@@ -128,6 +131,7 @@ export default function Settings({ onClose }: { onClose: () => void }) {
     try {
       await invoke('set_active_llm', { payload: { id } })
       setConfig((c) => ({ ...c, activeId: id }))
+      window.dispatchEvent(new CustomEvent('seednote-llm-config-changed'))
     } catch (e) {
       setError(String(e))
     }
@@ -139,6 +143,7 @@ export default function Settings({ onClose }: { onClose: () => void }) {
       await invoke('delete_llm_provider', { payload: { id } })
       const next = await invoke<LlmConfigPayload>('get_llm_config')
       setConfig(next)
+      window.dispatchEvent(new CustomEvent('seednote-llm-config-changed'))
       setEdits((e) => {
         const o = { ...e }
         delete o[id]
@@ -159,6 +164,13 @@ export default function Settings({ onClose }: { onClose: () => void }) {
     setTestResult(null)
     setTesting(true)
     try {
+      const activeId = config.activeId
+      const keyFromInput = activeId ? apiKeyInputs[activeId]?.trim() : ''
+      if (activeId && keyFromInput) {
+        await invoke('set_llm_api_key', {
+          payload: { providerId: activeId, apiKey: keyFromInput },
+        })
+      }
       await invoke('test_llm_connection')
       setTestResult('ok')
     } catch (e) {
@@ -196,7 +208,7 @@ export default function Settings({ onClose }: { onClose: () => void }) {
       opacity: 1,
       scale: 1,
       y: 0,
-      transition: { type: 'spring', stiffness: 300, damping: 25 },
+      transition: { type: 'spring' as const, stiffness: 300, damping: 25 },
     },
     exit: {
       opacity: 0,

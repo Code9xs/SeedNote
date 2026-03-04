@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { invoke } from '@tauri-apps/api/core'
 import { AnimatePresence, motion } from 'framer-motion'
-import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
-import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter'
-import { oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism'
+import NoteMilkdownEditor, { type NoteMilkdownEditorRef } from './NoteMilkdownEditor'
 
 type TocItem = { level: number; text: string }
 
@@ -56,15 +54,6 @@ function slug(text: string): string {
     .replace(/^-|-$/g, '') || 'heading'
 }
 
-function flattenToText(node: React.ReactNode): string {
-  if (typeof node === 'string' || typeof node === 'number') return String(node)
-  if (Array.isArray(node)) return node.map(flattenToText).join('')
-  if (node && typeof node === 'object' && 'props' in node && node.props && typeof node.props === 'object' && 'children' in node.props) {
-    return flattenToText((node.props as { children?: React.ReactNode }).children)
-  }
-  return ''
-}
-
 type NoteNode =
   | { type: 'dir'; name: string; children: NoteNode[] }
   | { type: 'file'; name: string; path: string }
@@ -78,6 +67,7 @@ function TreeItem({
   onContextMenu,
   onDropOnDir,
   setDragOverDir,
+  draggedPathRef,
 }: {
   node: NoteNode
   parentLogicalPath: string
@@ -87,6 +77,7 @@ function TreeItem({
   onContextMenu: (e: React.MouseEvent, kind: 'file' | 'dir', logicalPath: string) => void
   onDropOnDir: (fromPath: string, toDirLogical: string) => void
   setDragOverDir: (dir: string | null) => void
+  draggedPathRef: React.MutableRefObject<string | null>
 }) {
   if (node.type === 'file') {
     const isSelected = selectedPath === node.path
@@ -95,8 +86,12 @@ function TreeItem({
         data-tree-item
         draggable
         onDragStart={(e) => {
+          draggedPathRef.current = node.path
           e.dataTransfer.setData('text/plain', node.path)
           e.dataTransfer.effectAllowed = 'move'
+        }}
+        onDragEnd={() => {
+          draggedPathRef.current = null
         }}
         onContextMenu={(e) => {
           e.preventDefault()
@@ -121,27 +116,38 @@ function TreeItem({
   }
   const dirLogicalPath = parentLogicalPath ? `${parentLogicalPath}/${node.name}` : node.name
   const isDragOver = dragOverDir === dirLogicalPath
+  const dragHandlers = {
+    onDragOver: (e: React.DragEvent) => {
+      e.preventDefault()
+      e.stopPropagation()
+      e.dataTransfer.dropEffect = 'move'
+      setDragOverDir(dirLogicalPath)
+    },
+    onDragLeave: (e: React.DragEvent) => {
+      const related = e.relatedTarget as Node | null
+      if (!related || !e.currentTarget.contains(related)) setDragOverDir(null)
+    },
+    onDrop: (e: React.DragEvent) => {
+      e.preventDefault()
+      e.stopPropagation()
+      setDragOverDir(null)
+      const fromPath = draggedPathRef.current ?? e.dataTransfer.getData('text/plain')
+      if (fromPath && fromPath !== dirLogicalPath) onDropOnDir(fromPath, dirLogicalPath)
+      draggedPathRef.current = null
+    },
+  }
   return (
-    <div className="py-0.5" data-tree-item>
+    <div
+      className="py-0.5"
+      data-tree-item
+      {...dragHandlers}
+    >
       <div
         className={`rounded-lg px-2 py-0.5 text-xs font-medium text-slate-500 dark:text-neutral-400 transition-all duration-200 hover:translate-x-1 hover:bg-slate-100 dark:hover:bg-neutral-800 ${isDragOver ? 'bg-slate-200/80 dark:bg-neutral-700' : ''}`}
         onContextMenu={(e) => {
           e.preventDefault()
           e.stopPropagation()
           onContextMenu(e, 'dir', dirLogicalPath)
-        }}
-        onDragOver={(e) => {
-          e.preventDefault()
-          e.stopPropagation()
-          e.dataTransfer.dropEffect = 'move'
-          setDragOverDir(dirLogicalPath)
-        }}
-        onDragLeave={() => setDragOverDir(null)}
-        onDrop={(e) => {
-          e.preventDefault()
-          setDragOverDir(null)
-          const fromPath = e.dataTransfer.getData('text/plain')
-          if (fromPath && fromPath !== dirLogicalPath) onDropOnDir(fromPath, dirLogicalPath)
         }}
       >
         {node.name}
@@ -158,6 +164,7 @@ function TreeItem({
             onContextMenu={onContextMenu}
             onDropOnDir={onDropOnDir}
             setDragOverDir={setDragOverDir}
+            draggedPathRef={draggedPathRef}
           />
         ))}
       </div>
@@ -181,8 +188,10 @@ export default function Notes() {
     logicalPath: string
   } | null>(null)
   const [dragOverDir, setDragOverDir] = useState<string | null>(null)
+  const draggedPathRef = useRef<string | null>(null)
   const [archiveToastVisible, setArchiveToastVisible] = useState(false)
   const [archivedPath, setArchivedPath] = useState<string | null>(null)
+  const [autoSavedAt, setAutoSavedAt] = useState<number | null>(null)
   const [contentHighlight, setContentHighlight] = useState(false)
   const contextMenuRef = useRef<HTMLDivElement | null>(null)
   const [promptModal, setPromptModal] = useState<{
@@ -193,6 +202,21 @@ export default function Notes() {
   } | null>(null)
   const [promptInput, setPromptInput] = useState('')
   const promptInputRef = useRef<HTMLInputElement | null>(null)
+  const noteEditorRef = useRef<NoteMilkdownEditorRef | null>(null)
+  const noteScrollContainerRef = useRef<HTMLDivElement | null>(null)
+  const selectedPathRef = useRef<string | null>(selectedPath)
+  const saveDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  /** 上次保存的完整内容，用于避免编辑器重复触发 onMarkdownChange 时在「保存/已保存」间来回切换 */
+  const lastSavedContentRef = useRef<string>('')
+
+  useEffect(() => {
+    selectedPathRef.current = selectedPath
+    setAutoSavedAt(null)
+    if (saveDebounceRef.current) {
+      clearTimeout(saveDebounceRef.current)
+      saveDebounceRef.current = null
+    }
+  }, [selectedPath])
 
   const loadTree = useCallback(async () => {
     try {
@@ -214,6 +238,7 @@ export default function Notes() {
     try {
       const text = await invoke<string>('read_note', { logicalPath: path })
       setContent(text)
+      lastSavedContentRef.current = text
       setSelectedPath(path)
       setDirty(false)
       setError('')
@@ -257,17 +282,110 @@ export default function Notes() {
 
   const saveNote = useCallback(async () => {
     if (!selectedPath || !dirty) return
+    const toSave = noteEditorRef.current?.getMarkdown?.() ?? content
     try {
       await invoke('save_note', {
         logicalPath: selectedPath,
-        content,
+        content: toSave,
       })
+      setContent(toSave)
+      lastSavedContentRef.current = toSave
       setDirty(false)
       setError('')
     } catch (e) {
       setError(String(e))
     }
   }, [selectedPath, content, dirty])
+
+  /** 内容变更后 2s 防抖自动保存，保存完成后延后更新 UI 状态，避免打断输入/选区 */
+  const AUTO_SAVE_DEBOUNCE_MS = 2000
+  const scheduleAutoSave = useCallback(() => {
+    if (saveDebounceRef.current) clearTimeout(saveDebounceRef.current)
+    saveDebounceRef.current = setTimeout(async () => {
+      saveDebounceRef.current = null
+      const path = selectedPathRef.current
+      if (!path) return
+      const toSave = noteEditorRef.current?.getMarkdown?.()
+      if (toSave == null) return
+      try {
+        await invoke('save_note', { logicalPath: path, content: toSave })
+        lastSavedContentRef.current = toSave
+        /* 不在此处 setContent，避免触发重渲染打断编辑器焦点/选区；content 会在下次输入时由 onMarkdownChange 同步 */
+        requestAnimationFrame(() => {
+          setContent(toSave)
+          setDirty(false)
+          setError('')
+          setAutoSavedAt(Date.now())
+        })
+      } catch (e) {
+        setError(String(e))
+      }
+    }, AUTO_SAVE_DEBOUNCE_MS)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (saveDebounceRef.current) clearTimeout(saveDebounceRef.current)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (autoSavedAt == null) return
+    const t = setTimeout(() => setAutoSavedAt(null), 2000)
+    return () => clearTimeout(t)
+  }, [autoSavedAt])
+
+  /** 稳定引用，避免 useEditor 依赖变化导致每次输入后编辑器被销毁重建（只能输入一个字符即被打断） */
+  const onMarkdownChange = useCallback((md: string) => {
+    if (md === lastSavedContentRef.current) return
+    setContent(md)
+    setDirty(true)
+    setAutoSavedAt(null)
+    scheduleAutoSave()
+  }, [scheduleAutoSave])
+
+  /** 禁止编辑时笔记窗口被 ProseMirror scrollIntoView 自动上移：输入/按键/IME 后一段时间内的滚动视为程序触发并还原 */
+  const noteScrollSavedTopRef = useRef<number>(0)
+  const noteScrollRestoringRef = useRef<boolean>(false)
+  const noteScrollLastInputAtRef = useRef<number>(0)
+  useEffect(() => {
+    const el = noteScrollContainerRef.current
+    if (!el) return
+    const INPUT_TO_SCROLL_MS = 700
+    const markInput = () => {
+      noteScrollLastInputAtRef.current = Date.now()
+    }
+    const onScroll = () => {
+      if (noteScrollRestoringRef.current) {
+        noteScrollRestoringRef.current = false
+        return
+      }
+      if (Date.now() - noteScrollLastInputAtRef.current > INPUT_TO_SCROLL_MS) {
+        noteScrollSavedTopRef.current = el.scrollTop
+        return
+      }
+      noteScrollRestoringRef.current = true
+      el.scrollTop = noteScrollSavedTopRef.current
+      requestAnimationFrame(() => {
+        if (el.scrollTop !== noteScrollSavedTopRef.current) {
+          el.scrollTop = noteScrollSavedTopRef.current
+        }
+      })
+    }
+    el.addEventListener('keydown', markInput, true)
+    el.addEventListener('input', markInput, true)
+    el.addEventListener('compositionend', markInput, true)
+    el.addEventListener('compositionstart', markInput, true)
+    el.addEventListener('scroll', onScroll, { passive: true })
+    noteScrollSavedTopRef.current = el.scrollTop
+    return () => {
+      el.removeEventListener('keydown', markInput, true)
+      el.removeEventListener('input', markInput, true)
+      el.removeEventListener('compositionend', markInput, true)
+      el.removeEventListener('compositionstart', markInput, true)
+      el.removeEventListener('scroll', onScroll)
+    }
+  }, [])
 
   const headings = useMemo(() => getHeadings(content), [content])
 
@@ -292,7 +410,7 @@ export default function Notes() {
   const handleDropOnDir = useCallback(
     async (fromPath: string, toDirLogical: string) => {
       try {
-        await invoke('move_note', { fromLogical: fromPath, toDirLogical })
+        await invoke('move_note', { from_logical: fromPath, to_dir_logical: toDirLogical })
         if (selectedPath === fromPath) setSelectedPath(null)
         loadTree()
       } catch (e) {
@@ -377,6 +495,10 @@ export default function Notes() {
       <div className="flex flex-1 min-h-0">
         <aside
           className="w-56 shrink-0 overflow-y-auto border-r border-slate-100 dark:border-neutral-800 py-3 pl-4 pr-2 bg-white/80 dark:bg-neutral-900/80 backdrop-blur-md scrollbar-thin"
+          onDragOver={(e) => {
+            e.preventDefault()
+            e.dataTransfer.dropEffect = 'move'
+          }}
           onContextMenu={(e) => {
             if (!notesRoot?.trim()) return
             const target = e.target as HTMLElement
@@ -401,6 +523,7 @@ export default function Notes() {
                   onContextMenu={handleNoteContextMenu}
                   onDropOnDir={handleDropOnDir}
                   setDragOverDir={setDragOverDir}
+                  draggedPathRef={draggedPathRef}
                 />
               ))}
             </>
@@ -507,167 +630,78 @@ export default function Notes() {
                   placeholder="选择左侧笔记或从对话整理后在此编辑"
                   className="min-h-0 flex-1 w-full resize-none rounded-xl border border-slate-200 bg-white p-4 text-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500 dark:border-neutral-600 dark:bg-neutral-900 dark:text-white"
                 />
-                {dirty && (
-                  <button
-                    type="button"
-                    onClick={saveNote}
-                    className="mt-2 self-end rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700"
-                  >
-                    保存
-                  </button>
-                )}
+                <div className="mt-2 flex min-h-[2.5rem] items-center justify-end">
+                  {(dirty || autoSavedAt != null) && (
+                    <button
+                      type="button"
+                      onClick={dirty ? saveNote : undefined}
+                      disabled={!dirty}
+                      className={`rounded-lg px-4 py-2 text-sm font-medium ${
+                        !dirty && autoSavedAt != null
+                          ? 'bg-slate-200 text-slate-600 dark:bg-slate-600 dark:text-slate-300 cursor-default'
+                          : 'bg-blue-600 text-white hover:bg-blue-700'
+                      }`}
+                    >
+                      {dirty ? '保存' : '已保存'}
+                    </button>
+                  )}
+                </div>
               </>
             ) : (
-              <div
-                className={`notes-markdown min-h-0 flex-1 overflow-y-auto rounded-xl border border-slate-200 bg-white p-5 text-sm leading-[1.7] scrollbar-thin dark:border-neutral-800 dark:bg-neutral-900 ${contentHighlight && selectedPath === archivedPath ? 'note-breathe-glow' : ''}`}
-              >
-                <AnimatePresence mode="wait">
-                  <motion.div
-                    key={selectedPath ?? 'empty'}
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    exit={{ opacity: 0 }}
-                    transition={{ duration: 0.3 }}
-                    className="min-h-full"
-                  >
-                    <ReactMarkdown
-                      remarkPlugins={[remarkGfm]}
-                      components={{
-                    p: ({ children }) => (
-                      <p className="mb-3 last:mb-0 leading-[1.7] text-neutral-800 dark:text-neutral-200">
-                        {children}
-                      </p>
-                    ),
-                    ul: ({ children }) => (
-                      <ul className="my-3 list-disc pl-6 leading-[1.7]">{children}</ul>
-                    ),
-                    ol: ({ children }) => (
-                      <ol className="my-3 list-decimal pl-6 leading-[1.7]">{children}</ol>
-                    ),
-                    li: ({ children }) => (
-                      <li className="mb-1.5 leading-[1.7]">{children}</li>
-                    ),
-                    code: ({ className, children, ...props }) => {
-                      const match = /language-(\w+)/.exec(className ?? '')
-                      const isBlock = !!match
-                      if (isBlock) {
-                        const lang = match[1]
-                        return (
-                          <SyntaxHighlighter
-                            language={lang}
-                            style={oneDark}
-                            PreTag="div"
-                            customStyle={{
-                              margin: '0.75rem 0',
-                              padding: '1.25rem 1.5rem',
-                              borderRadius: '0.75rem',
-                              background: '#1f2937',
-                              fontSize: '0.8125rem',
-                              lineHeight: 1.6,
-                            }}
-                            codeTagProps={{ style: { fontFamily: 'ui-monospace, monospace' } }}
-                            showLineNumbers={false}
-                          >
-                            {String(children).replace(/\n$/, '')}
-                          </SyntaxHighlighter>
-                        )
-                      }
-                      return (
-                        <code
-                          className="rounded bg-slate-200 px-1.5 py-0.5 text-[0.8125rem] dark:bg-neutral-700 dark:text-neutral-200"
-                          {...props}
-                        >
-                          {children}
-                        </code>
-                      )
-                    },
-                    pre: ({ children }) => <>{children}</>,
-                    h1: ({ children }) => (
-                      <h1
-                        id={slug(flattenToText(children))}
-                        className="mb-2 mt-4 text-lg font-bold leading-tight scroll-mt-4 text-neutral-900 dark:text-neutral-100"
-                      >
-                        {children}
-                      </h1>
-                    ),
-                    h2: ({ children }) => (
-                      <h2
-                        id={slug(flattenToText(children))}
-                        className="mb-1.5 mt-3 text-base font-bold leading-tight scroll-mt-4 text-neutral-900 dark:text-neutral-100"
-                      >
-                        {children}
-                      </h2>
-                    ),
-                    h3: ({ children }) => (
-                      <h3
-                        id={slug(flattenToText(children))}
-                        className="mb-1 mt-3 text-sm font-semibold leading-tight scroll-mt-4 text-neutral-900 dark:text-neutral-100"
-                      >
-                        {children}
-                      </h3>
-                    ),
-                    h4: ({ children }) => (
-                      <h4
-                        id={slug(flattenToText(children))}
-                        className="mb-1 mt-2 text-sm font-semibold leading-tight scroll-mt-4 text-neutral-900 dark:text-neutral-100"
-                      >
-                        {children}
-                      </h4>
-                    ),
-                    h5: ({ children }) => (
-                      <h5
-                        id={slug(flattenToText(children))}
-                        className="mb-1 mt-2 text-sm font-medium leading-tight scroll-mt-4 text-neutral-900 dark:text-neutral-100"
-                      >
-                        {children}
-                      </h5>
-                    ),
-                    h6: ({ children }) => (
-                      <h6
-                        id={slug(flattenToText(children))}
-                        className="mb-1 mt-2 text-xs font-medium leading-tight scroll-mt-4 text-neutral-900 dark:text-neutral-100"
-                      >
-                        {children}
-                      </h6>
-                    ),
-                    blockquote: ({ children }) => (
-                      <blockquote className="my-3 border-l-2 border-slate-300 pl-4 italic leading-[1.7] text-neutral-600 dark:border-neutral-500 dark:text-neutral-400">
-                        {children}
-                      </blockquote>
-                    ),
-                    a: ({ href, children }) => (
-                      <a
-                        href={href}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-blue-600 underline dark:text-blue-400"
-                      >
-                        {children}
-                      </a>
-                    ),
-                    strong: ({ children }) => (
-                      <strong className="font-semibold">{children}</strong>
-                    ),
-                      }}
+              <>
+                <div
+                  ref={noteScrollContainerRef}
+                  className={`notes-markdown min-h-0 flex-1 overflow-y-auto rounded-xl border border-slate-200 bg-white p-5 text-sm leading-[1.7] scrollbar-thin dark:border-neutral-800 dark:bg-neutral-900 ${contentHighlight && selectedPath === archivedPath ? 'note-breathe-glow' : ''}`}
+                >
+                  <AnimatePresence mode="wait">
+                    <motion.div
+                      key={selectedPath ?? 'empty'}
+                      initial={{ opacity: 0 }}
+                      animate={{ opacity: 1 }}
+                      exit={{ opacity: 0 }}
+                      transition={{ duration: 0.3 }}
+                      className="min-h-full [&_[data-milkdown-root]]:min-h-full [&_.milkdown]:min-h-full"
                     >
-                      {content || ''}
-                    </ReactMarkdown>
-                  </motion.div>
-                </AnimatePresence>
-              </div>
+                      <NoteMilkdownEditor
+                        content={content}
+                        onMarkdownChange={onMarkdownChange}
+                        editorRef={noteEditorRef}
+                      />
+                    </motion.div>
+                  </AnimatePresence>
+                </div>
+                {/* 固定高度占位，避免保存按钮显隐时整行高度变化导致闪烁 */}
+                <div className="mt-2 flex min-h-[2.5rem] items-center justify-end">
+                  {(dirty || autoSavedAt != null) && (
+                    <button
+                      type="button"
+                      onClick={dirty ? saveNote : undefined}
+                      disabled={!dirty}
+                      className={`rounded-lg px-4 py-2 text-sm font-medium ${
+                        !dirty && autoSavedAt != null
+                          ? 'bg-slate-200 text-slate-600 dark:bg-slate-600 dark:text-slate-300 cursor-default'
+                          : 'bg-blue-600 text-white hover:bg-blue-700'
+                      }`}
+                    >
+                      {dirty ? '保存' : '已保存'}
+                    </button>
+                  )}
+                </div>
+              </>
             )}
             </div>
           </div>
         </div>
       </div>
 
-      {contextMenu && (
-        <div
-          ref={contextMenuRef}
-          className="fixed z-50 min-w-[140px] rounded-lg border border-slate-200 bg-white py-1 shadow-lg dark:border-neutral-600 dark:bg-neutral-800"
-          style={{ left: contextMenu.x, top: contextMenu.y }}
-          onClick={(e) => e.stopPropagation()}
-        >
+      {contextMenu &&
+        createPortal(
+          <div
+            ref={contextMenuRef}
+            className="fixed z-50 min-w-[140px] rounded-lg border border-slate-200 bg-white py-1 shadow-lg dark:border-neutral-600 dark:bg-neutral-800"
+            style={{ left: contextMenu.x, top: contextMenu.y }}
+            onClick={(e) => e.stopPropagation()}
+          >
           {contextMenu.kind === 'empty' && (
             <>
               <button
@@ -769,8 +803,9 @@ export default function Notes() {
               </button>
             </>
           )}
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
 
       {promptModal && (
         <div

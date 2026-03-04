@@ -5,28 +5,35 @@ use reqwest::Client;
 use serde_json::Value;
 
 pub struct OpenAIProvider {
-    base_url: String,
+    chat_url: String,
     api_key: String,
     model: String,
     client: Client,
 }
 
 impl OpenAIProvider {
-    pub fn new(base_url: String, api_key: String, model: String) -> Self {
+    /// path: 如 "/v1/chat/completions"（OpenAI/DeepSeek）或 "/chat/completions"（智谱等）
+    pub fn new(base_url: String, api_key: String, model: String, path: &str) -> Self {
         let client = Client::builder()
             .timeout(std::time::Duration::from_secs(120))
             .build()
             .unwrap_or_else(|_| Client::new());
+        let base = base_url.trim_end_matches('/').to_string();
+        let chat_url = if path.starts_with('/') {
+            format!("{}{}", base, path)
+        } else {
+            format!("{}/{}", base, path)
+        };
         Self {
-            base_url: base_url.trim_end_matches('/').to_string(),
+            chat_url,
             api_key,
             model,
             client,
         }
     }
 
-    fn url(&self) -> String {
-        format!("{}/v1/chat/completions", self.base_url)
+    fn url(&self) -> &str {
+        &self.chat_url
     }
 }
 
@@ -40,7 +47,7 @@ impl LlmProvider for OpenAIProvider {
         };
         let res = self
             .client
-            .post(&self.url())
+            .post(self.url())
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")
             .json(&body)
@@ -75,7 +82,7 @@ impl LlmProvider for OpenAIProvider {
         };
         let res = self
             .client
-            .post(&self.url())
+            .post(self.url())
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")
             .json(&body)

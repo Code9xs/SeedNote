@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-use crate::config::AppConfig;
-
 /// 笔记树节点：目录或文件
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -11,12 +9,11 @@ pub enum NoteNode {
     File { name: String, path: String },
 }
 
-fn notes_root() -> Result<PathBuf, String> {
-    let root = AppConfig::load()?.notes_root;
+pub fn parse_notes_root(root: &str) -> Result<PathBuf, String> {
     if root.is_empty() {
         return Err("笔记根目录未配置".to_string());
     }
-    let path = PathBuf::from(&root);
+    let path = PathBuf::from(root);
     if !path.is_absolute() {
         return Err("笔记根目录必须是绝对路径".to_string());
     }
@@ -24,8 +21,8 @@ fn notes_root() -> Result<PathBuf, String> {
 }
 
 /// 将逻辑路径（如 "中间件/ES/运维命令"）转为绝对文件路径（*.md）
-pub fn resolve_path(logical: &str) -> Result<PathBuf, String> {
-    let root = notes_root()?;
+pub fn resolve_path(root_dir: &str, logical: &str) -> Result<PathBuf, String> {
+    let root = parse_notes_root(root_dir)?;
     let trimmed = logical.trim().trim_end_matches(".md");
     if trimmed.is_empty() || trimmed.contains("..") {
         return Err("路径不能为空或包含 ..".to_string());
@@ -38,8 +35,8 @@ pub fn resolve_path(logical: &str) -> Result<PathBuf, String> {
 }
 
 /// 列出笔记树
-pub fn list_tree() -> Result<Vec<NoteNode>, String> {
-    let root = notes_root()?;
+pub fn list_tree(root_dir: &str) -> Result<Vec<NoteNode>, String> {
+    let root = parse_notes_root(root_dir)?;
     if !root.exists() {
         std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
         return Ok(vec![]);
@@ -48,8 +45,8 @@ pub fn list_tree() -> Result<Vec<NoteNode>, String> {
 }
 
 /// 列出所有叶子笔记的逻辑路径（供提取时提交给 LLM）
-pub fn list_leaf_paths() -> Result<Vec<String>, String> {
-    let tree = list_tree()?;
+pub fn list_leaf_paths(root_dir: &str) -> Result<Vec<String>, String> {
+    let tree = list_tree(root_dir)?;
     let mut paths = Vec::new();
     collect_leaf_paths(&tree, &mut paths);
     paths.sort();
@@ -93,14 +90,14 @@ fn walk_dir(root: &Path, current: &Path) -> Result<Vec<NoteNode>, String> {
 }
 
 /// 判断笔记文件是否已存在（用于智能合并前检查）
-pub fn note_exists(logical_path: &str) -> Result<bool, String> {
-    let path = resolve_path(logical_path)?;
+pub fn note_exists(root_dir: &str, logical_path: &str) -> Result<bool, String> {
+    let path = resolve_path(root_dir, logical_path)?;
     Ok(path.exists())
 }
 
 /// 读取笔记内容
-pub fn read_note(logical_path: &str) -> Result<String, String> {
-    let path = resolve_path(logical_path)?;
+pub fn read_note(root_dir: &str, logical_path: &str) -> Result<String, String> {
+    let path = resolve_path(root_dir, logical_path)?;
     if !path.exists() {
         return Ok(String::new());
     }
@@ -108,8 +105,8 @@ pub fn read_note(logical_path: &str) -> Result<String, String> {
 }
 
 /// 覆盖写入笔记（编辑器保存用）
-pub fn save_note(logical_path: &str, content: &str) -> Result<(), String> {
-    let path = resolve_path(logical_path)?;
+pub fn save_note(root_dir: &str, logical_path: &str, content: &str) -> Result<(), String> {
+    let path = resolve_path(root_dir, logical_path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -117,8 +114,8 @@ pub fn save_note(logical_path: &str, content: &str) -> Result<(), String> {
 }
 
 /// 追加写入笔记（整理到笔记用：若文件存在则在末尾追加）
-pub fn write_note(logical_path: &str, content: &str) -> Result<(), String> {
-    let path = resolve_path(logical_path)?;
+pub fn write_note(root_dir: &str, logical_path: &str, content: &str) -> Result<(), String> {
+    let path = resolve_path(root_dir, logical_path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -136,8 +133,8 @@ pub fn write_note(logical_path: &str, content: &str) -> Result<(), String> {
 }
 
 /// 删除笔记文件
-pub fn delete_note(logical_path: &str) -> Result<(), String> {
-    let path = resolve_path(logical_path)?;
+pub fn delete_note(root_dir: &str, logical_path: &str) -> Result<(), String> {
+    let path = resolve_path(root_dir, logical_path)?;
     if path.exists() {
         std::fs::remove_file(&path).map_err(|e| e.to_string())?;
     }
@@ -145,8 +142,8 @@ pub fn delete_note(logical_path: &str) -> Result<(), String> {
 }
 
 /// 将笔记移动到目标目录（逻辑路径：目标目录，如 "操作系统/Linux"）
-pub fn move_note(from_logical: &str, to_dir_logical: &str) -> Result<(), String> {
-    let from_path = resolve_path(from_logical)?;
+pub fn move_note(root_dir: &str, from_logical: &str, to_dir_logical: &str) -> Result<(), String> {
+    let from_path = resolve_path(root_dir, from_logical)?;
     if !from_path.exists() {
         return Err("源文件不存在".to_string());
     }
@@ -161,14 +158,14 @@ pub fn move_note(from_logical: &str, to_dir_logical: &str) -> Result<(), String>
         format!("{}/{}", to_dir_trimmed, file_name)
     };
     let content = std::fs::read_to_string(&from_path).map_err(|e| e.to_string())?;
-    save_note(&new_logical, &content)?;
+    save_note(root_dir, &new_logical, &content)?;
     std::fs::remove_file(&from_path).map_err(|e| e.to_string())?;
     Ok(())
 }
 
 /// 创建笔记目录（逻辑路径，如 "新分类/子分类"）
-pub fn create_note_dir(logical_dir: &str) -> Result<(), String> {
-    let root = notes_root()?;
+pub fn create_note_dir(root_dir: &str, logical_dir: &str) -> Result<(), String> {
+    let root = parse_notes_root(root_dir)?;
     let trimmed = logical_dir.trim().trim_end_matches('/');
     if trimmed.is_empty() || trimmed.contains("..") {
         return Err("目录路径不能为空或包含 ..".to_string());
@@ -182,13 +179,13 @@ pub fn create_note_dir(logical_dir: &str) -> Result<(), String> {
 }
 
 /// 新建空白笔记（逻辑路径，如 "新分类/新笔记"）
-pub fn create_note(logical_path: &str) -> Result<(), String> {
-    save_note(logical_path, "")
+pub fn create_note(root_dir: &str, logical_path: &str) -> Result<(), String> {
+    save_note(root_dir, logical_path, "")
 }
 
 /// 删除空目录（仅当目录为空时删除）
-pub fn delete_note_dir(logical_dir: &str) -> Result<(), String> {
-    let root = notes_root()?;
+pub fn delete_note_dir(root_dir: &str, logical_dir: &str) -> Result<(), String> {
+    let root = parse_notes_root(root_dir)?;
     let trimmed = logical_dir.trim().trim_end_matches('/');
     if trimmed.is_empty() || trimmed.contains("..") {
         return Err("目录路径不能为空或包含 ..".to_string());

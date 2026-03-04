@@ -7,18 +7,21 @@ use std::sync::Arc;
 /// 脱敏：移除 IP、私钥、业务域名等
 pub fn desensitize(text: &str) -> String {
     use regex::Regex;
+    use std::sync::OnceLock;
+
+    static RE_IPV4: OnceLock<Regex> = OnceLock::new();
+    static RE_PRIVATE_KEY: OnceLock<Regex> = OnceLock::new();
+    static RE_API_KEY: OnceLock<Regex> = OnceLock::new();
+
+    let re_ipv4 = RE_IPV4.get_or_init(|| Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}\b").unwrap());
+    let re_private_key = RE_PRIVATE_KEY.get_or_init(|| Regex::new(r"(?i)(-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)[\s\S]*?(-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)").unwrap());
+    let re_api_key = RE_API_KEY.get_or_init(|| Regex::new(r#"(?i)(api[_-]?key|apikey|secret)\s*[:=]\s*['"]?[\w-]{20,}['"]?"#).unwrap());
+
     let mut out = text.to_string();
-    // IPv4
-    if let Ok(re) = Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}\b") {
-        out = re.replace_all(&out, "[IP]").to_string();
-    }
-    // 私钥风格（常见前缀）
-    if let Ok(re) = Regex::new(r"(?i)(-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)[\s\S]*?(-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)") {
-        out = re.replace_all(&out, "[PRIVATE_KEY]").to_string();
-    }
-    if let Ok(re) = Regex::new(r#"(?i)(api[_-]?key|apikey|secret)\s*[:=]\s*['"]?[\w-]{20,}['"]?"#) {
-        out = re.replace_all(&out, "[API_KEY]").to_string();
-    }
+    out = re_ipv4.replace_all(&out, "[IP]").to_string();
+    out = re_private_key.replace_all(&out, "[PRIVATE_KEY]").to_string();
+    out = re_api_key.replace_all(&out, "[API_KEY]").to_string();
+    
     out
 }
 

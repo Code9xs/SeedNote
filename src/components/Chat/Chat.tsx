@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { AnimatePresence, motion } from 'framer-motion'
+import { Check, ChevronUp, PanelLeft } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
@@ -16,17 +17,34 @@ interface ExtractResult {
   markdown: string
 }
 
+const PRESET_NAMES: Record<string, string> = {
+  openai: 'OpenAI',
+  deepseek: 'DeepSeek',
+  zhipu: '智谱 GLM',
+  gemini: 'Google Gemini',
+  custom: '自定义',
+}
+
+interface LlmConfigPayload {
+  providers: { id: string; preset: string; model: string }[]
+  activeId: string
+}
+
 interface ChatProps {
   onOpenSettings: () => void
   onClose?: () => void
+  onToggleSidebar?: () => void
   messages: Message[]
   setMessages: Dispatch<SetStateAction<Message[]>>
 }
 
-export default function Chat({ onOpenSettings, onClose, messages, setMessages }: ChatProps) {
+export default function Chat({ onOpenSettings, onClose, onToggleSidebar, messages, setMessages }: ChatProps) {
   const [input, setInput] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  const [llmConfig, setLlmConfig] = useState<LlmConfigPayload>({ providers: [], activeId: '' })
+  const [modelSelectOpen, setModelSelectOpen] = useState(false)
+  const modelSelectRef = useRef<HTMLDivElement>(null)
   const [extractStep, setExtractStep] = useState<'select' | 'modal' | null>(null)
   const [extractOrigin, setExtractOrigin] = useState<{ x: number; y: number } | null>(null)
   const [extractModal, setExtractModal] = useState<{
@@ -53,6 +71,30 @@ export default function Chat({ onOpenSettings, onClose, messages, setMessages }:
 
   const streamingIdRef = useRef<string | null>(null)
   const messagesScrollRef = useRef<HTMLDivElement>(null)
+
+  const loadLlmConfig = useCallback(() => {
+    invoke<LlmConfigPayload>('get_llm_config').then(setLlmConfig).catch(() => {})
+  }, [])
+
+  useEffect(() => {
+    loadLlmConfig()
+    const onConfigChange = () => loadLlmConfig()
+    window.addEventListener('seednote-llm-config-changed', onConfigChange)
+    return () => window.removeEventListener('seednote-llm-config-changed', onConfigChange)
+  }, [loadLlmConfig])
+
+  useEffect(() => {
+    if (!modelSelectOpen) return
+    const onDocClick = (e: MouseEvent) => {
+      if (modelSelectRef.current?.contains(e.target as Node)) return
+      setModelSelectOpen(false)
+    }
+    const t = setTimeout(() => window.addEventListener('click', onDocClick), 0)
+    return () => {
+      clearTimeout(t)
+      window.removeEventListener('click', onDocClick)
+    }
+  }, [modelSelectOpen])
 
   useEffect(() => {
     const unlistenChunk = listen<[string, string]>('chat-stream-chunk', (event) => {
@@ -234,8 +276,20 @@ export default function Chat({ onOpenSettings, onClose, messages, setMessages }:
   return (
     <div className="flex h-full flex-col min-h-0">
       <header className="flex shrink-0 items-center justify-between border-b border-slate-100 px-5 py-3 dark:border-neutral-800">
-        <span className="font-medium text-slate-800 dark:text-neutral-100">对话</span>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-2 min-w-0">
+          {onToggleSidebar && (
+            <button
+              type="button"
+              onClick={onToggleSidebar}
+              aria-label="收起对话"
+              className="shrink-0 rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-neutral-700 dark:hover:text-neutral-300"
+            >
+              <PanelLeft className="w-5 h-5" />
+            </button>
+          )}
+          <span className="font-medium text-slate-800 dark:text-neutral-100 truncate">对话</span>
+        </div>
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={clearConversation}
@@ -394,14 +448,87 @@ export default function Chat({ onOpenSettings, onClose, messages, setMessages }:
                   </div>
                 )}
               </div>
-              <button
-                type="button"
-                onClick={send}
-                className="rounded-xl bg-blue-500 px-4 py-2 text-sm font-medium text-white hover:bg-blue-600 disabled:opacity-50 active:scale-95 transition-transform duration-150"
-                disabled={!input.trim() || loading}
-              >
-                发送
-              </button>
+              <div className="flex items-center gap-2">
+                <div ref={modelSelectRef} className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setModelSelectOpen((o) => !o)}
+                    className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-neutral-700 hover:bg-slate-50 focus:border-blue-400 focus:outline-none focus:ring-1 focus:ring-blue-400 dark:border-neutral-300 dark:bg-neutral-50 dark:text-neutral-900 dark:hover:bg-neutral-100"
+                    title="选择模型"
+                  >
+                    {llmConfig.providers.length === 0 ? (
+                      <span className="text-neutral-500">请先在设置中添加模型</span>
+                    ) : (
+                      <>
+                        <span>
+                          {(() => {
+                            const p = llmConfig.providers.find(
+                              (x) => x.id === (llmConfig.activeId || llmConfig.providers[0]?.id)
+                            )
+                            return p ? `${PRESET_NAMES[p.preset] ?? p.preset} · ${p.model}` : '选择模型'
+                          })()}
+                        </span>
+                        <ChevronUp
+                          className={`h-4 w-4 text-neutral-500 transition-transform ${modelSelectOpen ? '' : 'rotate-180'}`}
+                          aria-hidden
+                        />
+                      </>
+                    )}
+                  </button>
+                  <AnimatePresence>
+                    {modelSelectOpen && llmConfig.providers.length > 0 && (
+                      <motion.div
+                        initial={{ opacity: 0, scale: 0.95 }}
+                        animate={{ opacity: 1, scale: 1 }}
+                        exit={{ opacity: 0, scale: 0.95 }}
+                        transition={{ duration: 0.15 }}
+                        style={{ transformOrigin: 'center bottom' }}
+                        className="absolute bottom-full left-1/2 z-50 mb-1 min-w-full -translate-x-1/2 rounded-lg border border-slate-200 bg-white/95 py-1 shadow-xl backdrop-blur dark:border-neutral-600 dark:bg-neutral-800/95"
+                      >
+                        {llmConfig.providers.map((p) => {
+                          const isActive =
+                            p.id === (llmConfig.activeId || llmConfig.providers[0]?.id)
+                          return (
+                            <button
+                              key={p.id}
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  await invoke('set_active_llm', { payload: { id: p.id } })
+                                  setLlmConfig((c) => ({ ...c, activeId: p.id }))
+                                  setModelSelectOpen(false)
+                                } catch {
+                                  loadLlmConfig()
+                                }
+                              }}
+                              className={`flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm text-neutral-700 hover:bg-blue-50 dark:text-neutral-200 dark:hover:bg-blue-900/30 ${
+                                isActive ? 'bg-blue-50/80 dark:bg-blue-900/20' : ''
+                              }`}
+                            >
+                              {isActive ? (
+                                <Check className="h-4 w-4 shrink-0 text-blue-500" aria-hidden />
+                              ) : (
+                                <span className="h-4 w-4 shrink-0" aria-hidden />
+                              )}
+                              <span>
+                                {PRESET_NAMES[p.preset] ?? p.preset} · {p.model}
+                              </span>
+                            </button>
+                          )
+                        })}
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+                </div>
+                <button
+                  type="button"
+                  onClick={send}
+                  className="rounded-xl bg-blue-500 px-4 py-2 text-sm font-medium text-white hover:bg-blue-600 disabled:opacity-50 active:scale-95 transition-transform duration-150"
+                  disabled={!input.trim() || loading}
+                >
+                  发送
+                </button>
+              </div>
             </div>
           </div>
         </div>
