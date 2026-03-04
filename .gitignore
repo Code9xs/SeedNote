@@ -25,6 +25,7 @@ Thumbs.db
 .idea/
 .vscode/
 *.sublime-*
+.cursorrules
 
 # Tauri
 src-tauri/WixTools/
