@@ -84,6 +84,7 @@ pub fn run() {
             commands::get_notes_root,
             commands::set_notes_root,
             commands::list_note_tree,
+            commands::search_notes,
             commands::read_note,
             commands::save_note,
             commands::append_to_note,

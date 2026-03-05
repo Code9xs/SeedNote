@@ -9,6 +9,17 @@ pub enum NoteNode {
     File { name: String, path: String },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoteSearchHit {
+    pub path: String,
+    pub title: String,
+    pub snippet: String,
+    pub score: f32,
+    pub matched_term: String,
+    pub matched_index: usize,
+    pub matched_occurrence: usize,
+}
+
 pub fn parse_notes_root(root: &str) -> Result<PathBuf, String> {
     if root.is_empty() {
         return Err("笔记根目录未配置".to_string());
@@ -51,6 +62,135 @@ pub fn list_leaf_paths(root_dir: &str) -> Result<Vec<String>, String> {
     collect_leaf_paths(&tree, &mut paths);
     paths.sort();
     Ok(paths)
+}
+
+pub fn search_notes(root_dir: &str, query: &str, limit: usize) -> Result<Vec<NoteSearchHit>, String> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() || limit == 0 {
+        return Ok(vec![]);
+    }
+    let terms: Vec<&str> = q.split_whitespace().filter(|t| !t.is_empty()).collect();
+    if terms.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let mut hits: Vec<NoteSearchHit> = Vec::new();
+    let paths = list_leaf_paths(root_dir)?;
+    for path in paths {
+        let content = read_note(root_dir, &path)?;
+        let title = path
+            .rsplit('/')
+            .next()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| path.clone());
+        let path_lc = path.to_lowercase();
+        let title_lc = title.to_lowercase();
+        let content_lc = content.to_lowercase();
+
+        let mut score = 0.0_f32;
+        let mut best_match: Option<(String, usize, f32)> = None;
+        for term in &terms {
+            let path_hits = count_occurrences(&path_lc, term) as f32;
+            let title_hits = count_occurrences(&title_lc, term) as f32;
+            let body_hits = count_occurrences(&content_lc, term) as f32;
+            score += path_hits * 8.0;
+            score += title_hits * 6.0;
+            score += body_hits * 1.0;
+            if let Some(idx) = content_lc.find(term) {
+                let specificity = term.len() as f32 + body_hits;
+                match &best_match {
+                    Some((_, _, best_score)) if *best_score >= specificity => {}
+                    _ => {
+                        best_match = Some(((*term).to_string(), idx, specificity));
+                    }
+                }
+            }
+        }
+        if score <= 0.0 {
+            continue;
+        }
+        let (matched_term, matched_index) = match best_match {
+            Some((t, i, _)) => (t, i),
+            None => {
+                let fallback = terms[0].to_string();
+                let idx = content_lc.find(&fallback).unwrap_or(0);
+                (fallback, idx)
+            }
+        };
+        let matched_occurrence = count_occurrences_in_prefix(&content_lc, &matched_term, matched_index);
+        let snippet = build_snippet(&content, &content_lc, &terms);
+        hits.push(NoteSearchHit {
+            path,
+            title,
+            snippet,
+            score,
+            matched_term,
+            matched_index,
+            matched_occurrence,
+        });
+    }
+
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    hits.truncate(limit);
+    Ok(hits)
+}
+
+fn count_occurrences(haystack: &str, needle: &str) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    let mut count = 0;
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        count += 1;
+        start += pos + needle.len();
+    }
+    count
+}
+
+fn build_snippet(content: &str, content_lc: &str, terms: &[&str]) -> String {
+    let first_idx = terms.iter().filter_map(|t| content_lc.find(t)).min();
+    let raw = match first_idx {
+        Some(i) => slice_around(content, i, 80, 140),
+        None => content.chars().take(140).collect(),
+    };
+    raw.lines().map(str::trim).collect::<Vec<_>>().join(" ")
+}
+
+fn count_occurrences_in_prefix(haystack: &str, needle: &str, end_exclusive: usize) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    let end = end_exclusive.min(haystack.len());
+    let mut count = 0;
+    let mut start = 0;
+    while start < end {
+        let rem = &haystack[start..end];
+        if let Some(pos) = rem.find(needle) {
+            count += 1;
+            start += pos + needle.len();
+        } else {
+            break;
+        }
+    }
+    count
+}
+
+fn slice_around(s: &str, center: usize, left: usize, right: usize) -> String {
+    let mut start = center.saturating_sub(left);
+    while start > 0 && !s.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = center.saturating_add(right).min(s.len());
+    while end < s.len() && !s.is_char_boundary(end) {
+        end += 1;
+    }
+    s[start..end].to_string()
 }
 
 fn collect_leaf_paths(nodes: &[NoteNode], out: &mut Vec<String>) {

@@ -223,6 +223,22 @@ pub async fn list_note_tree(state: State<'_, AppState>) -> Result<Vec<notes::Not
     notes::list_tree(&root)
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SearchNotesPayload {
+    pub query: String,
+    pub limit: Option<usize>,
+}
+
+#[tauri::command]
+pub async fn search_notes(
+    payload: SearchNotesPayload,
+    state: State<'_, AppState>,
+) -> Result<Vec<notes::NoteSearchHit>, String> {
+    let root = get_notes_root_cached(&state).await?;
+    let limit = payload.limit.unwrap_or(30).min(100);
+    notes::search_notes(&root, &payload.query, limit)
+}
+
 #[tauri::command]
 pub async fn read_note(logical_path: String, state: State<'_, AppState>) -> Result<String, String> {
     let root = get_notes_root_cached(&state).await?;

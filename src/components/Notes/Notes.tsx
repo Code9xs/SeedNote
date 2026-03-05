@@ -58,6 +58,37 @@ type NoteNode =
   | { type: 'dir'; name: string; children: NoteNode[] }
   | { type: 'file'; name: string; path: string }
 
+interface NoteSearchHit {
+  path: string
+  title: string
+  snippet: string
+  score: number
+  matched_term: string
+  matched_index: number
+  matched_occurrence: number
+}
+
+interface PendingLocate {
+  path: string
+  term: string
+  index: number
+  occurrence: number
+  attempts: number
+}
+
+function findAllMatchIndices(text: string, term: string): number[] {
+  const out: number[] = []
+  if (!term) return out
+  let pos = 0
+  while (pos <= text.length - term.length) {
+    const idx = text.indexOf(term, pos)
+    if (idx < 0) break
+    out.push(idx)
+    pos = idx + term.length
+  }
+  return out
+}
+
 function TreeItem({
   node,
   parentLogicalPath,
@@ -179,6 +210,9 @@ export default function Notes() {
   const [content, setContent] = useState('')
   const [dirty, setDirty] = useState(false)
   const [error, setError] = useState('')
+  const [searchQuery, setSearchQuery] = useState('')
+  const [searchLoading, setSearchLoading] = useState(false)
+  const [searchResults, setSearchResults] = useState<NoteSearchHit[]>([])
   const [showSource, setShowSource] = useState(false)
   const [tocOpen, setTocOpen] = useState(true)
   const [contextMenu, setContextMenu] = useState<{
@@ -202,6 +236,11 @@ export default function Notes() {
   } | null>(null)
   const [promptInput, setPromptInput] = useState('')
   const promptInputRef = useRef<HTMLInputElement | null>(null)
+  const searchInputRef = useRef<HTMLInputElement | null>(null)
+  const sourceTextareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const pendingLocateRef = useRef<PendingLocate | null>(null)
+  const activeFlashElsRef = useRef<HTMLElement[]>([])
+  const [locateTick, setLocateTick] = useState(0)
   const noteEditorRef = useRef<NoteMilkdownEditorRef | null>(null)
   const noteScrollContainerRef = useRef<HTMLDivElement | null>(null)
   const selectedPathRef = useRef<string | null>(selectedPath)
@@ -247,9 +286,202 @@ export default function Notes() {
     }
   }, [])
 
+  const clearFlashOverlays = useCallback(() => {
+    for (const el of activeFlashElsRef.current) {
+      el.remove()
+    }
+    activeFlashElsRef.current = []
+  }, [])
+
+  const flashRange = useCallback((range: Range) => {
+    clearFlashOverlays()
+    const rects = Array.from(range.getClientRects())
+    if (rects.length === 0) return
+    const created: HTMLElement[] = []
+    for (const rect of rects) {
+      if (rect.width <= 0 || rect.height <= 0) continue
+      const el = document.createElement('span')
+      el.className = 'search-hit-flash-overlay'
+      el.style.left = `${rect.left}px`
+      el.style.top = `${rect.top}px`
+      el.style.width = `${rect.width}px`
+      el.style.height = `${rect.height}px`
+      document.body.appendChild(el)
+      created.push(el)
+    }
+    activeFlashElsRef.current = created
+    window.setTimeout(() => {
+      clearFlashOverlays()
+    }, 1600)
+  }, [clearFlashOverlays])
+
+  useEffect(() => {
+    return () => {
+      clearFlashOverlays()
+    }
+  }, [clearFlashOverlays])
+
   useEffect(() => {
     loadTree()
   }, [loadTree])
+
+  useEffect(() => {
+    const onKeydown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        searchInputRef.current?.focus()
+      }
+    }
+    window.addEventListener('keydown', onKeydown)
+    return () => window.removeEventListener('keydown', onKeydown)
+  }, [])
+
+  useEffect(() => {
+    const q = searchQuery.trim()
+    if (!q || !notesRoot.trim()) {
+      setSearchResults([])
+      setSearchLoading(false)
+      return
+    }
+    let cancelled = false
+    setSearchLoading(true)
+    const timer = setTimeout(async () => {
+      try {
+        const results = await invoke<NoteSearchHit[]>('search_notes', {
+          payload: { query: q, limit: 30 },
+        })
+        if (!cancelled) setSearchResults(results)
+      } catch (e) {
+        if (!cancelled) {
+          setSearchResults([])
+          setError(String(e))
+        }
+      } finally {
+        if (!cancelled) setSearchLoading(false)
+      }
+    }, 200)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [searchQuery, notesRoot])
+
+  useEffect(() => {
+    const pending = pendingLocateRef.current
+    if (!pending || pending.path !== selectedPath) return
+    const term = pending.term.trim()
+    if (!term) {
+      pendingLocateRef.current = null
+      return
+    }
+    const lowerTerm = term.toLowerCase()
+    const timer = window.setTimeout(() => {
+      if (showSource && sourceTextareaRef.current) {
+        const textarea = sourceTextareaRef.current
+        const lowerContent = content.toLowerCase()
+        let idx = pending.index
+        if (
+          idx < 0 ||
+          idx >= content.length ||
+          lowerContent.slice(idx, idx + lowerTerm.length) !== lowerTerm
+        ) {
+          idx = lowerContent.indexOf(lowerTerm)
+        }
+        if (idx >= 0) {
+          textarea.focus()
+          textarea.setSelectionRange(idx, idx + term.length)
+          const lines = content.slice(0, idx).split('\n').length - 1
+          const lineHeight = Number.parseFloat(getComputedStyle(textarea).lineHeight || '20') || 20
+          textarea.scrollTop = Math.max(0, (lines - 3) * lineHeight)
+          pendingLocateRef.current = null
+        } else {
+          pending.attempts += 1
+          if (pending.attempts <= 15) setLocateTick((v) => v + 1)
+          else pendingLocateRef.current = null
+        }
+        return
+      }
+
+      const container = noteScrollContainerRef.current
+      if (!container) return
+      const proseMirrors = Array.from(container.querySelectorAll<HTMLElement>('.ProseMirror')).filter(
+        (el) => el.offsetParent !== null && getComputedStyle(el).visibility !== 'hidden'
+      )
+
+      let located = false
+      for (const proseRoot of proseMirrors) {
+        const walker = document.createTreeWalker(proseRoot, NodeFilter.SHOW_TEXT)
+        const segments: Array<{ node: Text; start: number; end: number }> = []
+        let flat = ''
+        let n: Node | null = walker.nextNode()
+        while (n) {
+          if (n.nodeType === Node.TEXT_NODE) {
+            const node = n as Text
+            const val = node.nodeValue ?? ''
+            if (val.length > 0) {
+              const start = flat.length
+              flat += val
+              segments.push({ node, start, end: flat.length })
+            }
+          }
+          n = walker.nextNode()
+        }
+        const flatLc = flat.toLowerCase()
+        const renderMatches = findAllMatchIndices(flatLc, lowerTerm)
+        if (renderMatches.length === 0) continue
+
+        const rawLc = content.toLowerCase()
+        const rawMatches = findAllMatchIndices(rawLc, lowerTerm)
+        let targetIdx = renderMatches[Math.min(pending.occurrence, renderMatches.length - 1)]
+        if (pending.index >= 0 && content.length > 0) {
+          const ratio = pending.index / content.length
+          targetIdx = renderMatches.reduce((best, cur) => {
+            const bestDelta = Math.abs(best / Math.max(1, flat.length) - ratio)
+            const curDelta = Math.abs(cur / Math.max(1, flat.length) - ratio)
+            return curDelta < bestDelta ? cur : best
+          }, targetIdx)
+          if (rawMatches.length > 0 && renderMatches.length > 1) {
+            const occRatio = pending.occurrence / Math.max(1, rawMatches.length - 1)
+            const ratioPick = renderMatches[Math.round(occRatio * (renderMatches.length - 1))]
+            if (Math.abs(ratioPick - targetIdx) > term.length * 4) {
+              targetIdx = ratioPick
+            }
+          }
+        }
+
+        const mapOffset = (offset: number): { node: Text; offset: number } | null => {
+          for (const seg of segments) {
+            if (offset >= seg.start && offset <= seg.end) {
+              return { node: seg.node, offset: offset - seg.start }
+            }
+          }
+          const last = segments[segments.length - 1]
+          if (!last) return null
+          return { node: last.node, offset: last.end - last.start }
+        }
+
+        const startPos = mapOffset(targetIdx)
+        const endPos = mapOffset(targetIdx + term.length)
+        if (!startPos || !endPos) continue
+
+        const range = document.createRange()
+        range.setStart(startPos.node, startPos.offset)
+        range.setEnd(endPos.node, endPos.offset)
+        ;((startPos.node.parentElement as HTMLElement | null) ?? proseRoot).scrollIntoView({ behavior: 'smooth', block: 'center' })
+        requestAnimationFrame(() => flashRange(range))
+        pendingLocateRef.current = null
+        located = true
+        break
+      }
+
+      if (!located) {
+        pending.attempts += 1
+        if (pending.attempts <= 15) setLocateTick((v) => v + 1)
+        else pendingLocateRef.current = null
+      }
+    }, 90)
+    return () => window.clearTimeout(timer)
+  }, [content, selectedPath, showSource, locateTick])
 
   useEffect(() => {
     const onNotesSaved = (e: Event) => {
@@ -482,6 +714,23 @@ export default function Notes() {
     }
   }, [promptModal, promptInput, loadTree, loadNote])
 
+  const handleSelectSearchResult = useCallback(
+    async (hit: NoteSearchHit) => {
+      pendingLocateRef.current = {
+        path: hit.path,
+        term: hit.matched_term || searchQuery.trim(),
+        index: hit.matched_index ?? -1,
+        occurrence: hit.matched_occurrence ?? 0,
+        attempts: 0,
+      }
+      await loadNote(hit.path)
+      setLocateTick((v) => v + 1)
+      setSearchQuery('')
+      setSearchResults([])
+    },
+    [loadNote, searchQuery]
+  )
+
   return (
     <div className="flex h-full flex-col min-h-0">
       <header className="flex shrink-0 items-center justify-between border-b border-slate-100 px-5 py-3 dark:border-neutral-800">
@@ -492,6 +741,42 @@ export default function Notes() {
           </span>
         )}
       </header>
+      <div className="shrink-0 border-b border-slate-100 px-5 py-3 dark:border-neutral-800">
+        <input
+          ref={searchInputRef}
+          type="text"
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          disabled={!notesRoot?.trim()}
+          placeholder="搜索笔记（标题 / 路径 / 正文），Cmd/Ctrl+K 聚焦"
+          className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500 disabled:cursor-not-allowed disabled:bg-slate-100 dark:border-neutral-600 dark:bg-neutral-900 dark:text-white dark:disabled:bg-neutral-800"
+        />
+        {searchQuery.trim() && (
+          <div className="mt-2 max-h-56 overflow-y-auto rounded-lg border border-slate-200 bg-white dark:border-neutral-700 dark:bg-neutral-900">
+            {searchLoading ? (
+              <p className="px-3 py-2 text-sm text-slate-500 dark:text-neutral-400">搜索中...</p>
+            ) : searchResults.length === 0 ? (
+              <p className="px-3 py-2 text-sm text-slate-500 dark:text-neutral-400">没有匹配结果</p>
+            ) : (
+              searchResults.map((hit) => (
+                <button
+                  key={hit.path}
+                  type="button"
+                  onClick={() => handleSelectSearchResult(hit)}
+                  className={`block w-full border-b border-slate-100 px-3 py-2 text-left last:border-b-0 hover:bg-slate-50 dark:border-neutral-800 dark:hover:bg-neutral-800 ${
+                    selectedPath === hit.path ? 'bg-slate-100 dark:bg-neutral-800' : ''
+                  }`}
+                >
+                  <div className="truncate text-sm font-medium text-slate-800 dark:text-neutral-100">{hit.path}</div>
+                  <div className="mt-0.5 line-clamp-2 text-xs text-slate-500 dark:text-neutral-400">
+                    {hit.snippet || hit.title}
+                  </div>
+                </button>
+              ))
+            )}
+          </div>
+        )}
+      </div>
       <div className="flex flex-1 min-h-0">
         <aside
           className="w-56 shrink-0 overflow-y-auto border-r border-slate-100 dark:border-neutral-800 py-3 pl-4 pr-2 bg-white/80 dark:bg-neutral-900/80 backdrop-blur-md scrollbar-thin"
@@ -621,6 +906,7 @@ export default function Notes() {
             {showSource ? (
               <>
                 <textarea
+                  ref={sourceTextareaRef}
                   value={content}
                   onChange={(e) => {
                     setContent(e.target.value)
